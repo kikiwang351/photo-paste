@@ -4,7 +4,7 @@
 By Kiki
 """
 
-import os, sys, shutil, zipfile, copy, re, threading, tempfile, json
+import os, sys, shutil, zipfile, copy, re, threading, tempfile, json, queue, time
 from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
 from lxml import etree
@@ -18,6 +18,66 @@ IS_MAC = platform.system() == 'Darwin'
 
 VERSION = "3.1"
 GITHUB_REPO = "kikiwang351/photo-paste"
+
+# ── 背景執行緒 → 主執行緒的畫面更新佇列 ──
+# Tk 不是執行緒安全：背景執行緒不直接碰視窗元件，而是把要做的事丟進佇列，
+# 由主執行緒（App._pump_ui）定時取出執行，避免偶發當掉或關程式時報錯。
+_ui_queue = queue.Queue()
+
+def ui_call(fn):
+    """把一個『要動到畫面』的函式排給主執行緒執行（任何執行緒都可呼叫）"""
+    _ui_queue.put(fn)
+
+# ── 本次執行專用的暫存資料夾 ──
+# 旋轉、裁切、自動轉正產生的照片暫存都放這裡，關閉程式時整個刪掉，
+# 不會在電腦裡留下卷宗照片。
+_SESSION_PREFIX = "photo_paste_session_"
+_session_tmp = None
+
+def session_tmp_dir():
+    global _session_tmp
+    if _session_tmp is None or not os.path.isdir(_session_tmp):
+        _session_tmp = tempfile.mkdtemp(prefix=_SESSION_PREFIX)
+    return _session_tmp
+
+def new_tmp_path(suffix=".jpg"):
+    """在本次暫存資料夾裡建一個不會重名的暫存檔路徑"""
+    fd, p = tempfile.mkstemp(suffix=suffix, dir=session_tmp_dir())
+    os.close(fd)
+    return p
+
+def cleanup_session_tmp():
+    """關閉程式時刪除本次暫存資料夾"""
+    if _session_tmp:
+        shutil.rmtree(_session_tmp, ignore_errors=True)
+
+def cleanup_stale_session_tmps(max_age_days=3):
+    """清掉以前沒正常關閉（當機、強制結束）而殘留的暫存資料夾。
+    只刪超過 max_age_days 天沒動過的，避免誤刪另一個正在開的視窗的暫存。"""
+    try:
+        cutoff = time.time() - max_age_days * 86400
+        for d in Path(tempfile.gettempdir()).glob(_SESSION_PREFIX + "*"):
+            try:
+                if d.is_dir() and d.stat().st_mtime < cutoff:
+                    shutil.rmtree(d, ignore_errors=True)
+            except Exception:
+                pass
+    except Exception:
+        pass
+
+def natural_key(s):
+    """自然排序：IMG_2 排在 IMG_10 前面（和檔案總管的排序一致）"""
+    return [int(t) if t.isdigit() else t.lower() for t in re.split(r"(\d+)", str(s))]
+
+_XML_BAD_CHARS = re.compile("[\x00-\x08\x0b\x0c\x0e-\x1f\ufffe\uffff]")
+
+def xml_safe(s):
+    """去掉 Word（XML）不允許的控制字元。從 Word／網頁複製貼上的文字常夾帶
+    \\x0b（Word 的換行）等字元，不處理的話產生 Word 會整個失敗。"""
+    if not s:
+        return ""
+    s = str(s).replace("\x0b", " ").replace("\x0c", " ")
+    return _XML_BAD_CHARS.sub("", s)
 
 def _version_gt(a, b):
     """a 是否比 b 新：用數字式比較，避免字串比較的 '3.10' < '3.9' 陷阱"""
@@ -41,7 +101,7 @@ def check_for_update(root, on_found=None, on_status=None):
 
     def _report(kind, detail):
         if on_status:
-            root.after(0, lambda: on_status(kind, detail))
+            ui_call(lambda: on_status(kind, detail))
 
     def _check():
         try:
@@ -63,7 +123,7 @@ def check_for_update(root, on_found=None, on_status=None):
                 return
             notes = (data.get("body") or "").strip()   # Release 更新說明（新增功能）
             cb = on_found or _prompt_update
-            root.after(0, lambda: cb(latest, exe_url, notes))
+            ui_call(lambda: cb(latest, exe_url, notes))
             _report("newer", f"發現新版 v{latest}（目前 v{VERSION}）。")
         except Exception as e:
             # 自動檢查時靜默跳過（on_status=None）；手動檢查時把原因顯示出來方便 DEBUG
@@ -92,8 +152,18 @@ MIME_TYPES = {
     "jpg":  "image/jpeg", "jpeg": "image/jpeg",
     "png":  "image/png",  "bmp":  "image/bmp",
     "gif":  "image/gif",  "tiff": "image/tiff",
+    "tif":  "image/tiff", "jfif": "image/jpeg",
     "webp": "image/webp",
 }
+
+# 匯入時接受的副檔名（資料夾匯入與檔案選擇共用）
+IMPORT_EXTS = {".jpg", ".jpeg", ".jfif", ".png", ".bmp", ".gif", ".tif", ".tiff", ".webp"}
+IMPORT_FILETYPES = [("圖片", "*.jpg *.jpeg *.jfif *.png *.bmp *.gif *.tif *.tiff *.webp"),
+                    ("所有", "*.*")]
+
+# Word 能直接顯示的格式 → 放進 docx 時用的副檔名（依檔案實際內容判斷，不看副檔名）
+DOCX_IMG_EXT = {"JPEG": "jpg", "MPO": "jpg", "PNG": "png", "BMP": "bmp",
+                "GIF": "gif", "TIFF": "tiff"}
 
 # ── 設定檔（記住地點、上次使用的模板）──
 CONFIG_PATH = Path.home() / ".photo_paste_config.json"
@@ -189,7 +259,11 @@ def get_thumb(path, max_w, max_h):
         with _thumb_lock:
             if key in _thumb_cache:
                 return _thumb_cache[key].copy()
-        img = Image.open(path).convert("RGB")
+        with Image.open(path) as im:
+            # JPEG 直接用縮小解碼（只影響畫面上的縮圖，不影響輸出 Word 的畫質），大照片載入快很多
+            try: im.draft("RGB", (max_w, max_h))
+            except Exception: pass
+            img = im.convert("RGB")
         img.thumbnail((max_w, max_h), Image.LANCZOS)
         with _thumb_lock:
             if len(_thumb_cache) > 300:
@@ -211,11 +285,43 @@ def normalize_orientation(path):
         if orient in (0, 1):
             return path
         fixed = ImageOps.exif_transpose(img).convert("RGB")
-        tmp = tempfile.mktemp(suffix=".jpg")
+        tmp = new_tmp_path(".jpg")
         fixed.save(tmp, "JPEG", quality=95)
         return tmp
     except Exception:
         return path
+
+
+def prepare_image_for_docx(path, tmp_list):
+    """產生 Word 前逐張檢查照片，回傳 (要放進 Word 的檔案路徑, 副檔名)；讀不到回傳 None。
+    - 還帶 EXIF 方向的照片（手機直拍、還沒轉正就被合併）先轉正，避免在 Word 裡躺著
+    - WebP 等舊版 Word 看不到的格式，轉成無損 PNG
+    其餘照片原檔直接放入，不重新壓縮、不縮小，畫質不變。
+    新產生的暫存檔會加進 tmp_list，由呼叫端事後刪除。"""
+    try:
+        with Image.open(path) as im:
+            fmt = (im.format or "").upper()
+            orient = im.getexif().get(0x0112, 1)
+    except Exception:
+        return None
+    if orient not in (0, 1, None):
+        fixed = normalize_orientation(path)
+        if fixed != path:
+            tmp_list.append(fixed)
+            return fixed, "jpg"
+    ext = DOCX_IMG_EXT.get(fmt)
+    if ext:
+        return path, ext
+    try:
+        with Image.open(path) as im:
+            if im.mode == "CMYK":
+                im = im.convert("RGB")
+            out = new_tmp_path(".png")
+            im.save(out, "PNG")      # PNG 無損，不降畫質
+        tmp_list.append(out)
+        return out, "png"
+    except Exception:
+        return None
 
 
 # Notion 現代風配色
@@ -324,7 +430,7 @@ def stamp_label(src_path, label):
     ty = margin + pad - bb[1]
     draw.text((tx, ty), label, fill=(255, 255, 255), font=font)
 
-    out = tempfile.mktemp(suffix=".jpg")
+    out = new_tmp_path(".jpg")
     img_rgba.save(out, "JPEG", quality=95)
     return out
 
@@ -389,7 +495,7 @@ def make_grid_subtable(rIds, img_paths, pic_counter_start, cols, rows,
             etree.SubElement(pPr, f"{{{W}}}jc").set(f"{{{W}}}val", "center")
             sp = etree.SubElement(pPr, f"{{{W}}}spacing")
             sp.set(f"{{{W}}}before", "0"); sp.set(f"{{{W}}}after", "0")
-            if idx < len(rIds):
+            if idx < len(rIds) and rIds[idx]:   # rId 為 None = 這張讀不到，格子留白
                 emu_w, emu_h = each_sizes[idx] if idx < len(each_sizes) else (int(avail_w), int(avail_h))
                 r_elem = etree.SubElement(p, f"{{{W}}}r")
                 r_elem.append(make_inline_image_xml(rIds[idx], emu_w, emu_h, pic_counter))
@@ -489,7 +595,7 @@ def apply_custom_header(work_dir, header_text, log_cb):
                 new_r.append(rpr_copy)
             new_t = etree.SubElement(new_r, f"{{{W}}}t")
             new_t.set(XML_SPACE, "preserve")
-            new_t.text = header_text
+            new_t.text = xml_safe(header_text)
             changed = True
         if changed:
             tree.write(str(hf), xml_declaration=True, encoding="UTF-8", standalone=True)
@@ -501,10 +607,48 @@ def apply_custom_header(work_dir, header_text, log_cb):
 
 
 def process_docx(template, output, pages, desc_text, location_text, start_num, log_cb, label_merged=True, header_text=None):
-    # 每次用獨立暫存資料夾：避免「開始製作」「儲存」同時跑、或連點兩下時
-    # 共用同一個資料夾而互相刪除、導致產檔損壞
-    work_dir = Path(tempfile.mkdtemp(prefix="pp_work_"))
-    _stamp_tmps = []   # 追蹤 stamp_label 產生的暫存檔，最後統一刪除
+    """產生 Word 照片黏貼表，回傳『找不到或讀不到、已留白』的照片清單。
+
+    - 每次用獨立暫存資料夾：避免「開始製作」「儲存」同時跑、或連點兩下時互相刪除
+    - 不論成功或失敗，暫存資料夾與暫存照片都會清掉
+    - 先寫到暫存檔、完成後才一次換上，中途失敗不會把原本的輸出檔弄壞
+    """
+    work_dir = Path(tempfile.mkdtemp(prefix="pp_work_", dir=session_tmp_dir()))
+    tmp_files = []   # 標示燒印、轉正、格式轉換產生的暫存檔，最後統一刪除
+    output_path = Path(output)
+    tmp_out = output_path.with_name(output_path.name + ".產生中.tmp")
+    try:
+        missing = _build_docx(template, work_dir, tmp_files, pages, desc_text, location_text,
+                              start_num, log_cb, label_merged, header_text)
+        output_path.parent.mkdir(parents=True, exist_ok=True)
+        with zipfile.ZipFile(str(tmp_out), 'w', zipfile.ZIP_DEFLATED) as zout:
+            for file in work_dir.rglob("*"):
+                if file.is_file():
+                    zout.write(str(file), str(file.relative_to(work_dir)))
+        try:
+            os.replace(tmp_out, output_path)
+        except PermissionError:
+            raise RuntimeError(
+                f"輸出檔正在被 Word 或其他程式開啟，無法覆蓋：\n{output_path}\n\n"
+                f"請先關閉這個 Word 檔，再按一次。")
+    finally:
+        shutil.rmtree(work_dir, ignore_errors=True)
+        for f in tmp_files:
+            try: os.remove(f)
+            except Exception: pass
+        try:
+            if tmp_out.exists(): tmp_out.unlink()
+        except Exception:
+            pass
+    if missing:
+        log_cb(f"⚠️ 有 {len(missing)} 張照片找不到或無法讀取，該位置已留白")
+    log_cb(f"\n🎉 完成！輸出檔案：{output}")
+    return missing
+
+
+def _build_docx(template, work_dir, _stamp_tmps, pages, desc_text, location_text, start_num, log_cb, label_merged=True, header_text=None):
+    """把模板解壓到 work_dir 並填入所有頁面（由 process_docx 呼叫，負責打包與清理）"""
+    missing = []     # 找不到／讀不到而留白的照片
 
     with zipfile.ZipFile(template, 'r') as z:
         z.extractall(work_dir)
@@ -579,7 +723,9 @@ def process_docx(template, output, pages, desc_text, location_text, start_num, l
         keep_prefix：若提供且 text 以它開頭，前綴永遠 14pt（標題不縮），只縮後面內容。
         標題格（說明／照片編號）在模板是獨立格、不會經過這裡，本來就維持 14pt。
         """
-        text = text or ""
+        text = xml_safe(text)
+        if keep_prefix:
+            keep_prefix = xml_safe(keep_prefix)
         XML_SPACE = "{http://www.w3.org/XML/1998/namespace}space"
 
         def make_rpr(sz):
@@ -633,9 +779,28 @@ def process_docx(template, output, pages, desc_text, location_text, start_num, l
     sect_pr = body.find(f"{{{W}}}sectPr")
     for elem in list(body): body.remove(elem)
 
+    def prepare(src):
+        """產檔前檢查一張照片；讀不到就記下來並回傳 None（該格留白，不讓整份失敗）"""
+        got = prepare_image_for_docx(src, _stamp_tmps) if src else None
+        if got is None:
+            missing.append(src)
+            log_cb(f"⚠️ 照片找不到或無法讀取，該位置留白：{src}")
+        return got
+
+    def add_media(src, ext, stem):
+        """把照片原檔複製進 docx 並登記關聯，回傳 rId"""
+        nonlocal next_rid_num
+        ensure_ct(ext, MIME_TYPES.get(ext, "image/jpeg"))
+        dn = f"{stem}.{ext}"
+        shutil.copy2(src, media_dir/dn)
+        rId = f"rId{next_rid_num}"; next_rid_num += 1
+        nr = etree.SubElement(rels_root, f"{{{PKG_REL}}}Relationship")
+        nr.set("Id", rId); nr.set("Type", REL_IMAGE); nr.set("Target", f"media/{dn}")
+        return rId
+
     # 輔助：插入一張 page 的圖片到 photo_cell
     def insert_page_image(page, photo_cell, cell_h, gidx):
-        nonlocal pic_counter, next_rid_num
+        nonlocal pic_counter
         paths  = page.get("paths", [])
         layout = page.get("layout", "tb")
         clear_cell_content(photo_cell)
@@ -645,37 +810,31 @@ def process_docx(template, output, pages, desc_text, location_text, start_num, l
             GRID_CONF = {"tb":(1,2),"lr":(2,1),"g4":(2,2),"g6":(3,2)}
             gc,gr = GRID_CONF.get(layout,(1,len(paths)))
             if gc*gr < len(paths): gr=(len(paths)+gc-1)//gc
-            rids=[]
+            rids=[]; used_paths=[]
             for k,sp in enumerate(paths):
+                got = prepare(sp)
+                if got is None:
+                    rids.append(None); used_paths.append(None); continue
+                sp, ext = got
                 # 合併頁：依設定燒上 a/b/c 標示
                 if label_merged and k < len(LABEL_CHARS):
                     try:
                         sp = stamp_label(sp, LABEL_CHARS[k])
                         _stamp_tmps.append(sp)
+                        ext = "jpg"
                     except Exception as e:
                         log_cb(f"[警告] 標示燒印失敗：{e}")
-                ext=Path(sp).suffix.lower().lstrip(".")
-                mime=MIME_TYPES.get(ext, "image/jpeg")
-                ensure_ct(ext,mime)
-                dn=f"image_p{gidx+1:03d}_{k}.{ext}"
-                shutil.copy2(sp, media_dir/dn)
-                rId=f"rId{next_rid_num}"; next_rid_num+=1
-                nr=etree.SubElement(rels_root,f"{{{PKG_REL}}}Relationship")
-                nr.set("Id",rId); nr.set("Type",REL_IMAGE); nr.set("Target",f"media/{dn}")
-                rids.append(rId)
-            st,pic_counter=make_grid_subtable(rids,paths,pic_counter,gc,gr,cell_w_dxa,cell_h)
+                rids.append(add_media(sp, ext, f"image_p{gidx+1:03d}_{k}"))
+                used_paths.append(sp)
+            st,pic_counter=make_grid_subtable(rids,used_paths,pic_counter,gc,gr,cell_w_dxa,cell_h)
             photo_cell.append(st)
             photo_cell.append(etree.fromstring(f'<w:p xmlns:w="{W}"/>'))
         else:
-            ap=paths[0]
-            ext=Path(ap).suffix.lower().lstrip(".")
-            mime=MIME_TYPES.get(ext, "image/jpeg")
-            ensure_ct(ext,mime)
-            dn=f"image_p{gidx+1:03d}.{ext}"
-            shutil.copy2(ap, media_dir/dn)
-            rId=f"rId{next_rid_num}"; next_rid_num+=1
-            nr=etree.SubElement(rels_root,f"{{{PKG_REL}}}Relationship")
-            nr.set("Id",rId); nr.set("Type",REL_IMAGE); nr.set("Target",f"media/{dn}")
+            got = prepare(paths[0])
+            if got is None:
+                etree.SubElement(photo_cell, f"{{{W}}}p"); return
+            ap, ext = got
+            rId = add_media(ap, ext, f"image_p{gidx+1:03d}")
             ew,eh=calc_image_emu(ap,cell_w_dxa,cell_h)
             np_=etree.SubElement(photo_cell,f"{{{W}}}p")
             pp=etree.SubElement(np_,f"{{{W}}}pPr")
@@ -700,55 +859,56 @@ def process_docx(template, output, pages, desc_text, location_text, start_num, l
                 set_cell_text(c2[0], pl if pl is not None else location_text,
                               keep_prefix="地點：")
 
+    def clear_number(rows, row_offset):
+        """沒放東西的空格：清掉範本預設的編號（雙圖範本第二格原本寫死「02」），避免印出錯的編號"""
+        di = row_offset + 1
+        if di < len(rows):
+            c1 = rows[di].findall(f"{{{W}}}tc")
+            if len(c1) >= 4:
+                set_cell_text(c1[3], "")
+
     pic_counter  = 1
     total_pages  = len(pages)
     i = 0
 
+    # 每張表（一張紙）有 photos_per_page 個照片格；清單裡每個項目（單張、合併頁、空白頁）
+    # 依序各佔一格、各有一個編號，編號 = 起始編號 + 項目順序，不會重複或跳號。
     while i < total_pages:
-        page      = pages[i]
+        chunk     = pages[i:i + photos_per_page]
         photo_num = start_num + i
         new_table = copy.deepcopy(template_table)
         rows      = new_table.findall(f"{{{W}}}tr")
-        pct       = int((i+1)/total_pages*100)
+        last      = i + len(chunk)
+        pct       = int(last/total_pages*100)
         bar       = "█"*(pct//10)+"░"*(10-pct//10)
 
-        if page.get("type") == "blank":
-            pc = rows[photo_rows[0][0]].find(f"{{{W}}}tc")
-            clear_cell_content(pc)
-            etree.SubElement(pc, f"{{{W}}}p")
-            fill_desc_loc(rows, photo_rows[0][0], page, photo_num)
-            if photos_per_page == 2:
-                pc2 = rows[photo_rows[1][0]].find(f"{{{W}}}tc")
-                clear_cell_content(pc2)
-                etree.SubElement(pc2, f"{{{W}}}p")
-                fill_desc_loc(rows, photo_rows[1][0], page, photo_num+1)
-            log_cb(f"⬜ [{bar}]{pct:3d}%  第{i+1}/{total_pages}頁  空白頁  編號{photo_num:02d}")
-            i += 1
-
-        elif photos_per_page == 2:
-            pc1 = rows[photo_rows[0][0]].find(f"{{{W}}}tc")
-            insert_page_image(page, pc1, photo_rows[0][1], i)
-            fill_desc_loc(rows, photo_rows[0][0], page, photo_num)
-            page2 = pages[i+1] if i+1 < total_pages else None
-            pc2   = rows[photo_rows[1][0]].find(f"{{{W}}}tc")
-            if page2 and page2.get("type") != "blank":
-                insert_page_image(page2, pc2, photo_rows[1][1], i+1)
-                fill_desc_loc(rows, photo_rows[1][0], page2, photo_num+1)
-                log_cb(f"✅ [{bar}]{pct:3d}%  第{i+1}-{i+2}/{total_pages}頁  編號{photo_num:02d}-{photo_num+1:02d}")
-                i += 2
+        for s, (ri, rh) in enumerate(photo_rows):
+            pc = rows[ri].find(f"{{{W}}}tc")
+            if s < len(chunk):
+                pg = chunk[s]
+                if pg.get("type") == "blank":
+                    clear_cell_content(pc)
+                    etree.SubElement(pc, f"{{{W}}}p")
+                else:
+                    insert_page_image(pg, pc, rh, i + s)
+                fill_desc_loc(rows, ri, pg, photo_num + s)
             else:
-                clear_cell_content(pc2)
-                etree.SubElement(pc2, f"{{{W}}}p")
-                log_cb(f"✅ [{bar}]{pct:3d}%  第{i+1}/{total_pages}頁  編號{photo_num:02d}")
-                i += 1
+                # 最後一張紙沒填滿（例如雙圖範本照片是單數）：照片格留白、編號清空
+                clear_cell_content(pc)
+                etree.SubElement(pc, f"{{{W}}}p")
+                clear_number(rows, ri)
 
+        if len(chunk) == 1:
+            pg = chunk[0]
+            if pg.get("type") == "blank":
+                log_cb(f"⬜ [{bar}]{pct:3d}%  第{i+1}/{total_pages}頁  空白頁  編號{photo_num:02d}")
+            else:
+                tag = "🔗" if len(pg.get("paths", [])) >= 2 else "✅"
+                log_cb(f"{tag} [{bar}]{pct:3d}%  第{i+1}/{total_pages}頁  編號{photo_num:02d}")
         else:
-            pc = rows[photo_rows[0][0]].find(f"{{{W}}}tc")
-            insert_page_image(page, pc, photo_rows[0][1], i)
-            fill_desc_loc(rows, photo_rows[0][0], page, photo_num)
-            tag="🔗" if len(page.get("paths",[]))>=2 else "✅"
-            log_cb(f"{tag} [{bar}]{pct:3d}%  第{i+1}/{total_pages}頁  編號{photo_num:02d}")
-            i += 1
+            log_cb(f"✅ [{bar}]{pct:3d}%  第{i+1}-{last}/{total_pages}頁  "
+                   f"編號{photo_num:02d}-{photo_num+len(chunk)-1:02d}")
+        i = last
 
         body.append(new_table)
         if i < total_pages:
@@ -767,18 +927,8 @@ def process_docx(template, output, pages, desc_text, location_text, start_num, l
     if header_text:
         apply_custom_header(work_dir, header_text, log_cb)
 
-    output_path = Path(output)
-    if output_path.exists(): output_path.unlink()
-    with zipfile.ZipFile(str(output_path), 'w', zipfile.ZIP_DEFLATED) as zout:
-        for file in work_dir.rglob("*"):
-            if file.is_file():
-                zout.write(str(file), str(file.relative_to(work_dir)))
-
-    shutil.rmtree(work_dir)
-    for f in _stamp_tmps:
-        try: os.remove(f)
-        except Exception: pass
-    log_cb(f"\n🎉 完成！輸出檔案：{output}")
+    # 打包成 docx、清理暫存由 process_docx 負責
+    return missing
 
 
 # ─────────────────────────────────────────────────────────────────────
@@ -789,15 +939,22 @@ class CropWindow(tk.Toplevel):
     _last_pos = None   # 記住上次視窗位置，跨次開啟沿用（不再每次固定跳回原處）
 
     def __init__(self, parent, img_path, callback):
+        # 先讀圖再開視窗：照片讀不到時直接丟出錯誤，不會留下一個空的視窗
+        with Image.open(img_path) as _im:
+            orig_img = ImageOps.exif_transpose(_im).convert("RGB")
         super().__init__(parent)
         self.title("✂  裁切 / 旋轉照片")
         self.configure(bg=C["bg"])
         self.resizable(True, True)
         self.callback  = callback
-        self.orig_img  = ImageOps.exif_transpose(Image.open(img_path)).convert("RGB")
-        self._rect     = self._start = self._end = None
+        self.orig_img  = orig_img
+        self._rect    = self._start = self._end = None
         self._angle    = 0.0
-        self._rotated  = self.orig_img.copy()
+        # 預覽用小圖：拖角度滑桿時只轉小圖，畫面才不會卡；按確定時才用原圖計算，畫質不變
+        self._pv_src   = self.orig_img.copy()
+        self._pv_src.thumbnail((1000, 1000), Image.LANCZOS)
+        self._pv_ratio = self.orig_img.width / max(1, self._pv_src.width)   # 原圖 ÷ 預覽圖
+        self._rotated  = self._pv_src.copy()
 
         # 頂部標題
         hdr = tk.Frame(self, bg=C["topbar"], pady=8)
@@ -806,7 +963,7 @@ class CropWindow(tk.Toplevel):
                  fg="white", bg=C["topbar"], font=("",11,"bold")).pack(padx=14)
 
         # 畫布
-        self._update_scale(self.orig_img)
+        self._update_scale(self._pv_src)
         self.cv = tk.Canvas(self, width=self.disp_w, height=self.disp_h,
                             bg="#e8e8e8", cursor="crosshair", highlightthickness=2,
                             highlightbackground=C["card_border"])
@@ -882,9 +1039,9 @@ class CropWindow(tk.Toplevel):
         self._redraw()
 
     def _redraw(self):
-        self._rotated = self.orig_img.rotate(
+        self._rotated = self._pv_src.rotate(
             -self._angle, expand=True, resample=Image.BICUBIC,
-            fillcolor=(255,255,255)) if self._angle != 0 else self.orig_img.copy()
+            fillcolor=(255,255,255)) if self._angle != 0 else self._pv_src.copy()
         self._update_scale(self._rotated)
         self.cv.config(width=self.disp_w, height=self.disp_h)
         disp = self._rotated.resize((self.disp_w, self.disp_h), Image.LANCZOS)
@@ -892,19 +1049,30 @@ class CropWindow(tk.Toplevel):
         self.cv.delete("all")
         self.cv.create_image(0, 0, anchor="nw", image=self._tk_img)
 
+    def _clamp(self, x, y):
+        """滑鼠拖到畫布外時，座標夾回圖片範圍內（避免裁出黑邊）"""
+        return (min(max(0, x), self.disp_w), min(max(0, y), self.disp_h))
+
     def _press(self, e):
-        self._start = (e.x, e.y)
+        self._start = self._clamp(e.x, e.y)
+        self._end = None
         if self._rect: self.cv.delete(self._rect)
+        self._rect = None
 
     def _drag(self, e):
+        if self._start is None: return
         if self._rect: self.cv.delete(self._rect)
-        self._end = (e.x, e.y)
+        self._end = self._clamp(e.x, e.y)
         self._rect = self.cv.create_rectangle(
-            self._start[0], self._start[1], e.x, e.y,
+            self._start[0], self._start[1], self._end[0], self._end[1],
             outline="#e67e22", width=2, dash=(5,3))
 
     def _release(self, e):
-        self._end = (e.x, e.y)
+        if self._rect is None:
+            # 只是點一下、沒有拖拉：當作沒選取（只調角度時仍可直接確定）
+            self._start = self._end = None
+            return
+        self._end = self._clamp(e.x, e.y)
 
     def _reset(self):
         if self._rect: self.cv.delete(self._rect)
@@ -913,20 +1081,26 @@ class CropWindow(tk.Toplevel):
 
     def _do_confirm(self, mode):
         # 計算裁切後圖片
-        if not self._start or not self._end:
-            if self._angle == 0:
-                messagebox.showwarning("提示","請先拖拉選取裁切區域或調整角度",parent=self); return
-            tmp = tempfile.mktemp(suffix=".jpg")
-            self._rotated.save(tmp,"JPEG",quality=95)
+        has_sel = bool(self._start and self._end)
+        if not has_sel and self._angle == 0:
+            messagebox.showwarning("提示","請先拖拉選取裁切區域或調整角度",parent=self); return
+        # 用原圖（不是預覽小圖）旋轉與裁切，輸出畫質不變
+        full = self.orig_img.rotate(
+            -self._angle, expand=True, resample=Image.BICUBIC,
+            fillcolor=(255,255,255)) if self._angle != 0 else self.orig_img
+        if not has_sel:
+            tmp = new_tmp_path(".jpg")
+            full.save(tmp,"JPEG",quality=95)
         else:
-            x1=int(min(self._start[0],self._end[0])/self.scale)
-            y1=int(min(self._start[1],self._end[1])/self.scale)
-            x2=int(max(self._start[0],self._end[0])/self.scale)
-            y2=int(max(self._start[1],self._end[1])/self.scale)
+            k = self._pv_ratio / self.scale      # 畫面座標 → 原圖座標
+            x1=max(0, int(min(self._start[0],self._end[0])*k))
+            y1=max(0, int(min(self._start[1],self._end[1])*k))
+            x2=min(full.width,  int(max(self._start[0],self._end[0])*k))
+            y2=min(full.height, int(max(self._start[1],self._end[1])*k))
             if x2-x1<20 or y2-y1<20:
                 messagebox.showwarning("提示","選取區域太小（最小 20×20 像素）",parent=self); return
-            tmp = tempfile.mktemp(suffix=".jpg")
-            self._rotated.crop((x1,y1,x2,y2)).save(tmp,"JPEG",quality=95)
+            tmp = new_tmp_path(".jpg")
+            full.crop((x1,y1,x2,y2)).save(tmp,"JPEG",quality=95)
         self.callback(tmp, mode)
         self.destroy()
 
@@ -964,8 +1138,8 @@ class ThumbCard(tk.Frame):
                                   bg=C["card"], anchor="center")
         self.img_label.place(relx=0.5, rely=0.5, anchor="center")
 
-        # 用執行緒池載入縮圖
-        _load_pool.submit(self._load_preview_bg)
+        # 用執行緒池載入縮圖（標示開關在主執行緒先讀好，背景不碰 Tk 變數）
+        _load_pool.submit(self._load_preview_bg, self._show_label())
 
         if page.get("type") == "blank":
             label = f"#{index+1}  ⬜ 空白頁"
@@ -975,8 +1149,10 @@ class ThumbCard(tk.Frame):
             label = f"#{index+1}  🔲 4合1"
         elif len(page.get("paths", [])) == 2:
             label = f"#{index+1}  🌱 2合1"
-        else:
+        elif page.get("paths"):
             label = f"#{index+1}  {Path(page['paths'][0]).name}"
+        else:
+            label = f"#{index+1}"
         short = label if len(label) <= 45 else label[:42] + "..."
 
         self.num_label = tk.Label(self, text="", bg=C["card"])  # 佔位，實際顯示在 info_row
@@ -1044,7 +1220,14 @@ class ThumbCard(tk.Frame):
                   self._img_frame, info_row):
             w.bind("<Button-1>", self._on_click)
 
-    def _make_preview(self, max_w, card_w=None):
+    def _show_label(self):
+        """合併頁縮圖要不要畫 a/b/c 標示（只在主執行緒呼叫）"""
+        try:
+            return bool(self.app.label_merged_var.get())
+        except Exception:
+            return False
+
+    def _make_preview(self, max_w, card_w=None, show_label=False):
         if card_w is None: card_w = max_w
         try:
             if self.page.get("type") == "blank":
@@ -1061,9 +1244,6 @@ class ThumbCard(tk.Frame):
             def fit(img, mw, mh):
                 r = min(mw/img.width, mh/img.height)
                 return img.resize((int(img.width*r), int(img.height*r)), Image.LANCZOS)
-
-            show_label = (hasattr(self.app, "label_merged_var") and
-                          self.app.label_merged_var.get())
 
             def draw_cell_label(draw, ox, oy, idx, cell_w):
                 """在格子左上角畫小標示"""
@@ -1165,15 +1345,15 @@ class ThumbCard(tk.Frame):
         for child in self.winfo_children():
             if isinstance(child, tk.Frame): child.config(bg=color)
 
-    def _load_preview_bg(self):
-        """背景執行緒載入縮圖，完成後更新 UI"""
+    def _load_preview_bg(self, show_label=False):
+        """背景執行緒載入縮圖（只做 PIL 影像處理），完成後交給主執行緒更新畫面"""
         if getattr(self.app, "_closed", False):
             return   # 視窗已關就別再做白工
         try:
             card_w  = self._card_w_for_load
             thumb_w = card_w - 16
             thumb_h = self._thumb_h  # 固定高度（初始化時設定）
-            preview = self._make_preview(thumb_w, card_w)
+            preview = self._make_preview(thumb_w, card_w, show_label)
 
             # 強制放入固定尺寸畫布（置中，等比縮放）
             # 這確保所有卡片（單圖、合併圖）高度完全一致，不閃爍不錯位
@@ -1187,12 +1367,15 @@ class ThumbCard(tk.Frame):
             oy = (thumb_h - nh) // 2
             canvas.paste(resized, (ox, oy))
 
-            new_photo = ImageTk.PhotoImage(canvas)
             def update():
-                if not self.winfo_exists(): return
-                self._photo = new_photo
-                self.img_label.config(image=self._photo)
-            self.after(0, update)
+                # Tk 圖片物件一定要在主執行緒建立／釋放，背景建立會偶發當掉
+                try:
+                    if not self.winfo_exists(): return
+                    self._photo = ImageTk.PhotoImage(canvas)
+                    self.img_label.config(image=self._photo)
+                except Exception:
+                    pass
+            ui_call(update)
         except Exception:
             pass
 
@@ -1215,7 +1398,7 @@ class ThumbCard(tk.Frame):
     def reload_preview(self):
         """圖片內容變了（旋轉/翻轉/裁切後）就地重載縮圖，不重建整張卡片"""
         try:
-            _load_pool.submit(self._load_preview_bg)
+            _load_pool.submit(self._load_preview_bg, self._show_label())
         except Exception:
             pass
 
@@ -1287,6 +1470,11 @@ class App:
         self._normalizing   = 0            # 背景自動轉正進行中的批次數
 
         self._build_ui()
+
+        # 主執行緒定時處理背景排進來的畫面更新（記錄、縮圖、完成提示…）
+        self.root.after(30, self._pump_ui)
+        # 背景清掉以前當機殘留的暫存照片資料夾
+        threading.Thread(target=cleanup_stale_session_tmps, daemon=True).start()
 
         # 視窗關閉時清理執行緒池
         self.root.protocol("WM_DELETE_WINDOW", self._on_close)
@@ -1784,25 +1972,27 @@ class App:
         dlg.wait_window()
         if result[0] is None: return
 
-        self._save_history()
-        exts = {".jpg",".jpeg",".png",".bmp",".gif",".tiff",".webp"}
-
         if result[0] == "files":
             paths = filedialog.askopenfilenames(
                 title="選擇照片（可複選）",
-                filetypes=[("圖片","*.jpg *.jpeg *.png *.bmp *.gif *.tiff *.webp"),("所有","*.*")])
+                filetypes=IMPORT_FILETYPES)
             if not paths: return
             final_paths = list(paths)
         else:
             folder = filedialog.askdirectory(title="選擇照片資料夾")
             if not folder: return
-            final_paths = sorted([
-                str(Path(folder)/f) for f in sorted(os.listdir(folder))
-                if Path(f).suffix.lower() in exts
-            ])
+            try:
+                names = os.listdir(folder)
+            except Exception as e:
+                messagebox.showerror("錯誤", f"無法讀取資料夾：{e}"); return
+            # 自然排序：IMG_2 排在 IMG_10 前面，和檔案總管看到的順序一致
+            final_paths = [str(Path(folder)/f) for f in sorted(names, key=natural_key)
+                           if Path(f).suffix.lower() in IMPORT_EXTS
+                           and (Path(folder)/f).is_file()]
             if not final_paths:
                 messagebox.showinfo("提示", "資料夾內找不到照片"); return
 
+        self._save_history()   # 真的有選到照片才記復原點（取消不會多一步）
         new_pages = []
         for p in final_paths:
             pg = {"type":"photo","paths":[p],"orig_path":p,"desc":None,"loc":None,"sort_key":""}
@@ -1815,8 +2005,7 @@ class App:
         """插入照片到選取頁後面（可一次多選）"""
         paths = filedialog.askopenfilenames(
             title="選擇要插入的照片（可複選）",
-            filetypes=[("圖片","*.jpg *.jpeg *.png *.bmp *.gif *.tiff *.webp"),
-                       ("所有","*.*")])
+            filetypes=IMPORT_FILETYPES)
         if not paths: return
 
         self._save_history()
@@ -2029,6 +2218,8 @@ class App:
 
         def do_merge(layout):
             self._save_history()
+            # 按下當下才讀路徑：期間若背景自動轉正完成，才會拿到轉正後的照片
+            paths = [self.pages[i]["paths"][0] for i in idxs]
             first_desc = None
             first_loc  = None
             for i in idxs:
@@ -2159,6 +2350,9 @@ class App:
         # 防止批次處理途中又被點一次而同時跑兩批
         if getattr(self, "_transforming", False):
             self.log("⏳ 上一批影像還在處理中，請稍候…"); return
+        # 剛匯入的照片還在背景自動轉正：同時旋轉同一張，會有一邊的結果被蓋掉
+        if getattr(self, "_normalizing", 0) > 0:
+            messagebox.showinfo("請稍候", "照片正在自動轉正中，請等幾秒再旋轉／翻轉。"); return
 
         self._save_history()
         total = len(targets)
@@ -2173,9 +2367,10 @@ class App:
                     try:
                         path = page["paths"][0]
                         self.log(f"  [{idx+1}/{total}] 處理中：{Path(path).name}")
-                        img = Image.open(path).convert("RGB")
+                        with Image.open(path) as im:
+                            img = im.convert("RGB")
                         result = transform_fn(img)
-                        tmp = tempfile.mktemp(suffix=".jpg")
+                        tmp = new_tmp_path(".jpg")
                         result.save(tmp, "JPEG", quality=95)
                         with _thumb_lock:
                             keys_to_del = [k for k in _thumb_cache if k.startswith(path + "|")]
@@ -2190,7 +2385,7 @@ class App:
             finally:
                 self._transforming = False
                 # 回主執行緒，就地重載有變動的縮圖（不重建整張卡片）
-                self.root.after(0, lambda: self._refresh_changed_previews(changed_pages))
+                ui_call(lambda: self._refresh_changed_previews(changed_pages))
 
         threading.Thread(target=worker, daemon=True).start()
 
@@ -2214,27 +2409,38 @@ class App:
             messagebox.showinfo("🌱 提示", "空白頁無法編輯"); return
         if len(page.get("paths",[])) != 1:
             messagebox.showinfo("🌱 提示", "合併頁無法直接裁切，請先按「✂ 拆開」再裁切"); return
+        if getattr(self, "_normalizing", 0) > 0:
+            messagebox.showinfo("請稍候", "照片正在自動轉正中，請等幾秒再裁切。"); return
         # 永遠從原始圖開始裁切
-        orig = page.get("orig_path", page["paths"][0])
-        sel_idx = self._selected.index
+        orig = page.get("orig_path") or page["paths"][0]
+        if not Path(orig).exists():
+            orig = page["paths"][0]
+        if not Path(orig).exists():
+            messagebox.showerror("錯誤", f"找不到這張照片：\n{orig}"); return
         def on_crop_done(new_path, mode):
+            # 用開啟裁切時的那一頁（不依賴目前選取，期間畫面重建也不會出錯）
             self._save_history()
             if mode == "replace":
-                changed_id = id(self._selected.page)
+                changed_id = id(page)
                 # 清除快取
-                old_path = self._selected.page["paths"][0]
+                old_path = page["paths"][0]
                 with _thumb_lock:
                     keys_to_del = [k for k in _thumb_cache if k.startswith(old_path + "|")]
                     for k in keys_to_del: del _thumb_cache[k]
-                self._selected.page["paths"][0] = new_path
-                self._selected.page["orig_path"] = orig
+                page["paths"][0] = new_path
+                page["orig_path"] = orig
                 self._refresh_changed_previews({changed_id})
             elif mode == "new_page":
+                sel_idx = next((k for k, p in enumerate(self.pages) if p is page),
+                               len(self.pages) - 1)
                 self.pages.insert(sel_idx + 1,
                                    {"type":"photo","paths":[new_path],
                                     "orig_path":orig,"desc":None,"loc":None,"sort_key":""})
                 self._schedule_rebuild()
-        CropWindow(self.root, orig, on_crop_done)
+        try:
+            CropWindow(self.root, orig, on_crop_done)
+        except Exception as e:
+            messagebox.showerror("錯誤", f"無法開啟這張照片：\n{orig}\n\n{e}")
 
     # ── 復原 ──
     def _sync_descs_to_pages(self):
@@ -2376,7 +2582,7 @@ class App:
                     def done():
                         self._refresh_changed_previews(changed)
                         self.log(f"🔄 已自動轉正 {len(changed)} 張")
-                    self.root.after(0, done)
+                    ui_call(done)
 
         threading.Thread(target=worker, daemon=True).start()
 
@@ -2527,6 +2733,69 @@ class App:
             self._rebuilding = False
             raise
 
+    # ── 產檔前共用檢查（開始製作、儲存共用）──
+    def _read_start_num(self):
+        """讀「起始照片編號」；不是 1 以上整數就提示並回傳 None"""
+        try:
+            n = int(self.start_var.get())
+        except Exception:
+            n = None
+        if n is None or n < 1:
+            messagebox.showerror("錯誤", "「起始照片編號」請填 1 以上的整數。")
+            return None
+        return n
+
+    def _clean_output_text(self):
+        """讀輸出路徑：去掉前後空白與引號（Win11「複製路徑」會帶引號）、自動補 .docx"""
+        output = self.output_var.get().strip().strip('"').strip()
+        if not output:
+            return ""
+        if not output.lower().endswith(".docx"):
+            output += ".docx"
+        if output != self.output_var.get():
+            self.output_var.set(output)
+        return output
+
+    @staticmethod
+    def _file_locked(path):
+        """檔案已存在而且被 Word 等程式開著（無法覆蓋）就回傳 True"""
+        if not os.path.exists(path):
+            return False
+        try:
+            with open(path, "r+b"):
+                return False
+        except PermissionError:
+            return True
+        except Exception:
+            return False
+
+    def _confirm_unreadable_photos(self, pages):
+        """產檔前確認每張照片都讀得到；有問題就列出來，問要不要繼續（那些位置留白）"""
+        bad = []
+        for pg in pages:
+            if pg.get("type") == "blank":
+                continue
+            for p in pg.get("paths", []):
+                try:
+                    with Image.open(p):
+                        pass
+                except Exception:
+                    bad.append(str(p))
+        if not bad:
+            return True
+        detail = "\n".join(bad[:5])
+        if len(bad) > 5:
+            detail += f"\n...（共 {len(bad)} 張）"
+        return messagebox.askyesno("⚠️ 有照片讀不到",
+            f"有 {len(bad)} 張照片找不到或無法讀取（可能被移動、刪除，或不是照片檔）：\n\n"
+            f"{detail}\n\n仍要產生 Word 嗎？（這些位置會留白，編號照舊）")
+
+    def _template_key(self):
+        """記在專案檔裡的模板代號：內建模板記名稱（每次開程式內建模板的位置都不同）"""
+        if getattr(self, "template_is_bundled", False):
+            return "bundled:" + Path(self.template_path).name
+        return self.template_path
+
     # ── 專案存檔 / 匯入 ──
     def save_project(self):
         """儲存專案：輸出 Word + 複製照片 + 存 .phk"""
@@ -2538,82 +2807,105 @@ class App:
         if not self.pages:
             messagebox.showerror("錯誤", "請先新增照片！"); return
 
-        output = self.output_var.get().strip()
+        output = self._clean_output_text()
         if not output:
             messagebox.showerror("錯誤", "請設定輸出路徑！"); return
-        if not output.lower().endswith(".docx"):
-            output += ".docx"
-            self.output_var.set(output)
+        start_num = self._read_start_num()
+        if start_num is None: return
 
-        output_path = Path(output)
+        output_path = Path(os.path.abspath(output))
         # 資料夾名稱 = Word 檔名（不含副檔名）
         folder_name = output_path.stem
-        folder_path = output_path.parent / folder_name
-        folder_path.mkdir(parents=True, exist_ok=True)
+        if output_path.parent.name == folder_name:
+            # 已經在同名的專案資料夾裡（例如匯入專案後再儲存）：直接存回這個資料夾，
+            # 不再往下多建一層「專案\專案\」
+            folder_path = output_path.parent
+        else:
+            folder_path = output_path.parent / folder_name
         photos_dir = folder_path / "photos"
-        photos_dir.mkdir(exist_ok=True)
+        word_out = str(folder_path / f"{folder_name}.docx")
+        if self._file_locked(word_out):
+            messagebox.showerror("錯誤", f"這個 Word 檔正在開啟中，無法覆蓋：\n{word_out}\n\n請先關閉它再儲存。")
+            return
+
+        if not self._confirm_unreadable_photos(self.pages): return
 
         # 複製所有照片到 photos/，更新 page 路徑
         import pickle
         saved_pages = copy.deepcopy(self.pages)
         copied = {}   # {原路徑: 新路徑}，避免同一張複製多次
-        img_counter = [0]
+        photos_dir_norm = os.path.normcase(os.path.abspath(str(photos_dir)))
 
         def copy_photo(src):
-            """複製一張照片，相同來源只複製一次"""
+            """複製一張照片，相同來源只複製一次。
+            已經在這個專案 photos 資料夾裡的照片（匯入後再儲存）直接沿用、不重複複製；
+            新照片取不重複的檔名，絕不覆蓋 photos 裡已有的照片。"""
             if not src or not Path(src).exists():
                 return src
             if src in copied:
                 return copied[src]
-            img_counter[0] += 1
+            if os.path.normcase(os.path.abspath(os.path.dirname(src))) == photos_dir_norm:
+                copied[src] = src
+                return src
             ext = Path(src).suffix or ".jpg"
-            dst = photos_dir / f"img_{img_counter[0]:04d}{ext}"
+            n = 1
+            while (photos_dir / f"img_{n:04d}{ext}").exists():
+                n += 1
+            dst = photos_dir / f"img_{n:04d}{ext}"
             shutil.copy2(src, dst)
             copied[src] = str(dst)
             return str(dst)
 
-        for page in saved_pages:
-            page["paths"] = [copy_photo(p) for p in page.get("paths", [])]
-            # orig_path 不複製到 photos 資料夾（避免重複）
-            # .phk 裡保留原始路徑，讓匯入後仍可繼續編輯
-            # photos 資料夾只放最終使用的照片（paths[0]）
-            page["orig_path"] = page["paths"][0] if page.get("paths") else None
+        try:
+            photos_dir.mkdir(parents=True, exist_ok=True)
+            for page in saved_pages:
+                page["paths"] = [copy_photo(p) for p in page.get("paths", [])]
+                # orig_path 不複製到 photos 資料夾（避免重複）
+                # photos 資料夾只放最終使用的照片（paths[0]）
+                page["orig_path"] = page["paths"][0] if page.get("paths") else None
 
-        # 儲存 .phk
-        phk_path = folder_path / f"{folder_name}.phk"
-        project_data = {
-            "version":       1,
-            "pages":         saved_pages,
-            "desc":          self.desc_var.get(),
-            "location":      self.loc_var.get(),
-            "header":        self.header_var.get(),
-            "start_num":     self.start_var.get(),
-            "template_path": self.template_path,
-            "output_path":   str(folder_path / f"{folder_name}.docx"),
-        }
-        with open(str(phk_path), "wb") as f:
-            pickle.dump(project_data, f)
+            # 儲存 .phk
+            phk_path = folder_path / f"{folder_name}.phk"
+            project_data = {
+                "version":       1,
+                "pages":         saved_pages,
+                "desc":          self.desc_var.get(),
+                "location":      self.loc_var.get(),
+                "header":        self.header_var.get(),
+                "start_num":     start_num,
+                "template_path": self.template_path,
+                "template_key":  self._template_key(),
+                "output_path":   word_out,
+            }
+            with open(str(phk_path), "wb") as f:
+                pickle.dump(project_data, f)
+        except Exception as e:
+            messagebox.showerror("錯誤", f"儲存專案失敗：\n{e}"); return
 
         # 輸出 Word 到資料夾內
-        word_out = str(folder_path / f"{folder_name}.docx")
         self.log(f"💾 儲存專案到：{folder_path}")
         self._producing = True
+        # Tk 的設定值在主執行緒先讀好，背景執行緒不碰 Tk
+        template    = self.template_path
+        desc_text   = self.desc_var.get().strip()
+        loc_text    = self.loc_var.get().strip()
+        label_mg    = self.label_merged_var.get()
+        header_text = (self.header_var.get().strip()
+                       if getattr(self, "template_is_bundled", False) else None)
 
         def worker():
             try:
-                process_docx(self.template_path, word_out, saved_pages,
-                             self.desc_var.get().strip(),
-                             self.loc_var.get().strip(),
-                             self.start_var.get(), self.log,
-                             label_merged=self.label_merged_var.get(),
-                             header_text=(self.header_var.get().strip()
-                                          if getattr(self, "template_is_bundled", False) else None))
+                missing = process_docx(template, word_out, saved_pages,
+                             desc_text, loc_text, start_num, self.log,
+                             label_merged=label_mg, header_text=header_text)
                 self.log(f"📦 專案已儲存：{phk_path}")
                 def done():
+                    extra = (f"\n\n⚠️ 有 {len(missing)} 張照片讀不到，該位置已留白。"
+                             if missing else "")
                     messagebox.showinfo("💾 儲存完成",
                         f"專案已儲存！\n\n資料夾：{folder_path}\n"
                         f"Word：{folder_name}.docx\n"
-                        f"存檔：{folder_name}.phk")
+                        f"存檔：{folder_name}.phk{extra}")
                     if self.open_after_var.get():
                         try:
                             import os, sys
@@ -2621,12 +2913,12 @@ class App:
                                 os.startfile(word_out)
                         except Exception as ex:
                             self.log(f"無法開啟：{ex}")
-                self.root.after(0, done)
+                ui_call(done)
             except Exception as e:
                 import traceback
                 err_msg = str(e)   # 先存起來：except 結束後 e 會被回收，lambda 是延後執行
                 self.log(f"[ERROR] {e}\n{traceback.format_exc()}")
-                self.root.after(0, lambda m=err_msg: messagebox.showerror("錯誤", m))
+                ui_call(lambda m=err_msg: messagebox.showerror("錯誤", m))
             finally:
                 self._producing = False
 
@@ -2673,14 +2965,17 @@ class App:
         self.header_var.set(data.get("header", DEFAULT_HEADER))
         self.start_var.set(data.get("start_num", 1))
 
-        tmpl = data.get("template_path", "")
-        if tmpl and Path(tmpl).exists():
-            self.template_path = tmpl
-            self.template_lbl.config(text=f"📄 {Path(tmpl).name}", fg="white")
-            # 判斷還原的模板是不是內建的，決定頁首欄可否編輯
-            bundled_paths = {str(p) for _, p in get_bundled_templates()}
-            self.template_is_bundled = str(tmpl) in bundled_paths
-            self._update_header_field_state()
+        tmpl = data.get("template_path", "") or ""
+        key  = data.get("template_key", "") or ""
+        bundled = {n: str(p) for n, p in get_bundled_templates()}
+        # 內建模板每次開程式的位置都不同，用名稱找回（舊專案檔沒有 template_key，看檔名）
+        bname = key[len("bundled:"):] if key.startswith("bundled:") else Path(tmpl).name
+        if (key.startswith("bundled:") or not (tmpl and Path(tmpl).exists())) and bname in bundled:
+            self._set_template(bundled[bname], bname, f"bundled:{bname}")
+        elif tmpl and Path(tmpl).exists():
+            self._set_template(tmpl, Path(tmpl).name, tmpl)
+        elif tmpl:
+            self.log(f"⚠️ 專案原本的模板找不到：{tmpl}，沿用目前的模板")
 
         out = data.get("output_path", "")
         if out: self.output_var.set(out)
@@ -2691,8 +2986,31 @@ class App:
         self.log(f"📥 已匯入專案：{Path(phk_path).name}（{len(self.pages)} 頁）")
         messagebox.showinfo("匯入完成", f"已載入 {len(self.pages)} 頁，可繼續編輯！")
 
+    def _pump_ui(self):
+        """主執行緒：取出背景排進來的畫面更新逐一執行，之後每 30ms 再來一次"""
+        if self._closed:
+            return
+        for _ in range(300):          # 一次最多做 300 件，避免卡住畫面
+            try:
+                fn = _ui_queue.get_nowait()
+            except queue.Empty:
+                break
+            try:
+                fn()
+            except Exception:
+                pass
+        try:
+            self.root.after(30, self._pump_ui)
+        except Exception:
+            pass
+
     def _on_close(self):
-        """關閉視窗時清理執行緒池，避免程式關不乾淨、行程殘留背景"""
+        """關閉視窗時清理執行緒池與暫存照片，避免程式關不乾淨、行程殘留背景"""
+        if getattr(self, "_producing", False):
+            if not messagebox.askyesno("還在產生 Word",
+                    "Word 檔還在產生中，現在關閉的話這次的檔案不會完成。\n\n確定要關閉嗎？",
+                    parent=self.root):
+                return
         self._closed = True   # 讓背景 worker 知道視窗已關閉
         try:
             # cancel_futures 丟掉還沒開始的預覽任務（Python 3.9+），不等它跑完
@@ -2710,6 +3028,8 @@ class App:
             self.root.destroy()
         except Exception:
             pass
+        # 旋轉、裁切、轉正產生的暫存照片一併刪除，電腦裡不留卷宗照片
+        cleanup_session_tmp()
 
     def log(self, msg):
         """執行緒安全的 log：統一排到主執行緒執行"""
@@ -2724,10 +3044,7 @@ class App:
                 self.log_text.config(state="disabled")
             except Exception:
                 pass
-        try:
-            self.root.after(0, _do)
-        except Exception:
-            pass
+        ui_call(_do)
 
     # ── 執行 ──
     def run(self):
@@ -2738,33 +3055,43 @@ class App:
             messagebox.showerror("錯誤", "請先選擇模板 DOCX！"); return
         if not self.pages:
             messagebox.showerror("錯誤", "請先新增照片！"); return
-        output = self.output_var.get().strip()
+        output = self._clean_output_text()   # 去引號、自動補 .docx
         if not output:
             messagebox.showerror("錯誤", "請設定輸出路徑！"); return
-        # 自動補 .docx
-        if not output.lower().endswith(".docx"):
-            output += ".docx"
-            self.output_var.set(output)
+        start_num = self._read_start_num()
+        if start_num is None: return
+        output = os.path.abspath(output)     # 完成訊息顯示完整路徑，才知道存在哪
+        if self._file_locked(output):
+            messagebox.showerror("錯誤", f"輸出的 Word 檔正在開啟中，無法覆蓋：\n{output}\n\n"
+                                 "請先關閉它，或改一個檔名再按一次。")
+            return
+        if not self._confirm_unreadable_photos(self.pages): return
+
+        # 按下當下先拍快照：產檔途中再拖動、刪除也不會影響這次輸出
+        pages_snap  = copy.deepcopy(self.pages)
+        template    = self.template_path
+        desc_text   = self.desc_var.get().strip()
+        loc_text    = self.loc_var.get().strip()
+        label_mg    = self.label_merged_var.get()
+        header_text = (self.header_var.get().strip()
+                       if getattr(self, "template_is_bundled", False) else None)
 
         self._producing = True
         self.log_text.config(state="normal")
         self.log_text.delete("1.0", tk.END)
         self.log_text.config(state="disabled")
-        self.log(f"開始處理 {len(self.pages)} 頁...")
 
         def worker():
             try:
-                total = len(self.pages)
+                total = len(pages_snap)
                 self.log(f"🌿 開始處理 {total} 頁...")
-                process_docx(self.template_path, output, self.pages,
-                             self.desc_var.get().strip(),
-                             self.loc_var.get().strip(),
-                             self.start_var.get(), self.log,
-                             label_merged=self.label_merged_var.get(),
-                             header_text=(self.header_var.get().strip()
-                                          if getattr(self, "template_is_bundled", False) else None))
+                missing = process_docx(template, output, pages_snap,
+                             desc_text, loc_text, start_num, self.log,
+                             label_merged=label_mg, header_text=header_text)
                 def on_complete():
-                    messagebox.showinfo("🌿 完成", f"輸出完成！\n\n{output}")
+                    extra = (f"\n\n⚠️ 有 {len(missing)} 張照片讀不到，該位置已留白。"
+                             if missing else "")
+                    messagebox.showinfo("🌿 完成", f"輸出完成！\n\n{output}{extra}")
                     if self.open_after_var.get():
                         import subprocess, sys
                         try:
@@ -2775,12 +3102,12 @@ class App:
                                 subprocess.run(["open", output])
                         except Exception as ex:
                             messagebox.showwarning("提示", f"無法自動開啟：{ex}")
-                self.root.after(0, on_complete)
+                ui_call(on_complete)
             except Exception as e:
                 import traceback
                 err_msg = str(e)   # 先存起來：except 結束後 e 會被回收，lambda 是延後執行
                 self.log(f"[ERROR] {e}\n{traceback.format_exc()}")
-                self.root.after(0, lambda m=err_msg: messagebox.showerror("錯誤", m))
+                ui_call(lambda m=err_msg: messagebox.showerror("錯誤", m))
             finally:
                 self._producing = False
 
